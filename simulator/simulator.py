@@ -288,10 +288,24 @@ def load_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def append_ops(ops_path: Path, op: str, rel_path: str, ts: float | None = None) -> float:
+def append_ops(
+    ops_path: Path,
+    op: str,
+    rel_path: str,
+    ts: float | None = None,
+    *,
+    new_rel_path: str | None = None,
+) -> float:
+    """Append one op to S/ops.jsonl as {ts, op, rel_path} (+ new_rel_path for renames).
+
+    For renames, *rel_path* is the old name and *new_rel_path* is the new name so
+    restore can undo without guessing.
+    """
     if ts is None:
         ts = time.time()
-    record = {"ts": ts, "op": op, "rel_path": rel_path}
+    record: dict[str, Any] = {"ts": ts, "op": op, "rel_path": rel_path}
+    if new_rel_path is not None:
+        record["new_rel_path"] = new_rel_path
     with open(ops_path, "a", encoding="utf-8") as f:
         f.write(json.dumps(record) + "\n")
     return ts
@@ -401,14 +415,17 @@ def cmd_setup(dir_arg: str, n_files: int) -> int:
             text = _SAMPLE_TEXT.format(n=i) * rng.randint(1, 3)
             dest.write_text(text, encoding="utf-8")
 
-        digest = sha256_file(dest)
-        size = dest.stat().st_size
-        manifest["files"][rel.replace("\\", "/")] = {"sha256": digest, "size": size}
-
-        # Also copy original to backup for restore
+        # Copy pristine original to S/backup (outside P — no monitored events).
+        # Manifest hashes are taken from the backup copy so restore always verifies
+        # against the same bytes that were saved at creation time.
         backup_dest = s / "backup" / Path(rel)
         backup_dest.parent.mkdir(parents=True, exist_ok=True)
+        assert not _is_inside(backup_dest, p)
         shutil.copy2(dest, backup_dest)
+
+        digest = sha256_file(backup_dest)
+        size = backup_dest.stat().st_size
+        manifest["files"][rel.replace("\\", "/")] = {"sha256": digest, "size": size}
 
     write_json(s / "manifest.json", manifest)
     print(f"setup: created {n_files} files in {p}")
@@ -463,19 +480,40 @@ def _write_first_malicious_ts(s: Path) -> float:
     return ts
 
 
-def _backup_file_outside_p(p: Path, s: Path, rel: str) -> None:
-    """Copy target to S/backup BEFORE malicious ops (no events inside P).
+def _verify_backups_or_abort(s: Path, manifest: dict[str, Any], rels: list[str]) -> None:
+    """Ensure S/backup originals exist and match manifest SHA-256/size.
 
-    SECURITY: backup lives outside P so a monitor on P does not see these copies.
+    Backups are taken only at setup. Modes must never refresh them. Exit code 3
+    if a backup is missing or its digest differs from the manifest.
     """
-    src = safe_join(p, rel)
-    if not src.is_file():
-        return
-    dest = s / "backup" / Path(rel)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    # Copy into S only — never create anything under P here.
-    assert not _is_inside(dest, p)
-    shutil.copy2(src, dest)
+    backup_root = s / "backup"
+    files: dict[str, Any] = manifest.get("files", {})
+    for rel in rels:
+        meta = files.get(rel)
+        if not isinstance(meta, dict):
+            print(
+                f"ERROR: Manifest entry missing for {rel}. "
+                f"Refusing to proceed (exit 3).",
+                file=sys.stderr,
+            )
+            sys.exit(3)
+        dest = backup_root / Path(rel)
+        if not dest.is_file():
+            print(
+                f"ERROR: Missing backup for {rel} at {dest}. "
+                f"Run 'setup' again. Refusing to proceed (exit 3).",
+                file=sys.stderr,
+            )
+            sys.exit(3)
+        digest = sha256_file(dest)
+        size = dest.stat().st_size
+        if digest != meta.get("sha256") or size != meta.get("size"):
+            print(
+                f"ERROR: Backup for {rel} does not match manifest "
+                f"(sha256/size mismatch). Refusing to proceed (exit 3).",
+                file=sys.stderr,
+            )
+            sys.exit(3)
 
 
 def mode_normal(
@@ -528,7 +566,7 @@ def mode_normal(
         if dest.exists():
             continue
         src.rename(dest)
-        append_ops(ops_path, "rename", f"{rel}->{new_rel}")
+        append_ops(ops_path, "rename", rel, new_rel_path=new_rel)
         touched += 1
         time.sleep(rng.uniform(0.5, 2.0))
 
@@ -545,9 +583,10 @@ def mode_ransomware(
     jitter: float,
     max_files: int,
 ) -> int:
-    """Simulate ransomware: backup outside P, then overwrite/rename or write+.locked.
+    """Simulate ransomware: overwrite/rename or write+.locked (NOT real encryption).
 
-    This is NOT real encryption; content is random bytes and originals are backed up.
+    Originals must already exist in S/backup from setup; this mode never refreshes
+    backups (that would capture earlier normal/mixed edits and break restore).
     """
     rels = [r for r in _list_manifest_rels(manifest) if safe_join(p, r).is_file()]
     rels = rels[:max_files]
@@ -555,9 +594,8 @@ def mode_ransomware(
         print("ransomware: no files to operate on")
         return 0
 
-    # Backup ALL targets to S/backup BEFORE any malicious operation
-    for rel in rels:
-        _backup_file_outside_p(p, s, rel)
+    # Verify pristine setup backups; never take or refresh backups here.
+    _verify_backups_or_abort(s, manifest, rels)
 
     first_ts_written = False
     touched = 0
@@ -589,7 +627,7 @@ def mode_ransomware(
             if locked_path.exists():
                 locked_path.unlink()
             src.rename(locked_path)
-            append_ops(ops_path, "rename_locked", f"{rel}->{locked_rel}")
+            append_ops(ops_path, "rename_locked", rel, new_rel_path=locked_rel)
         else:
             # Variant (b): write <name>.locked with urandom, then delete original
             data = os.urandom(size if size > 0 else 64)
@@ -658,7 +696,7 @@ def mode_mixed(
         if dest.exists():
             continue
         src.rename(dest)
-        append_ops(ops_path, "rename_ext", f"{rel}->{new_rel}")
+        append_ops(ops_path, "rename_ext", rel, new_rel_path=new_rel)
         touched += 1
         time.sleep(delay)
 
@@ -817,6 +855,85 @@ def cmd_run(
 # restore
 # ---------------------------------------------------------------------------
 
+def _parse_rename_paths(rel_path: str, new_rel_path: str | None) -> tuple[str | None, str | None]:
+    """Return (old_rel, new_rel) from an ops record (supports legacy 'old->new')."""
+    if new_rel_path:
+        return rel_path, new_rel_path
+    if "->" in rel_path:
+        old, new = rel_path.split("->", 1)
+        return old, new
+    return None, rel_path
+
+
+def _safe_unlink_rel(p: Path, rel: str) -> None:
+    """Delete a simulator-created relative path under P; never the marker."""
+    if not rel or rel == MARKER_NAME or rel.endswith("/" + MARKER_NAME):
+        return
+    try:
+        path = safe_join(p, rel)
+    except ValueError:
+        return
+    if path.name == MARKER_NAME:
+        return
+    if path.is_file():
+        path.unlink(missing_ok=True)
+
+
+def _undo_ops(p: Path, s: Path, manifest_files: set[str]) -> None:
+    """Undo create/rename/delete recorded in S/ops.jsonl (idempotent).
+
+    Only removes or renames paths the simulator recorded. Never touches the
+    marker or unrelated user files. Manifest originals are left for the
+    backup-copy step (edits/overwrites/deletes are repaired from S/backup).
+    """
+    ops_path = s / "ops.jsonl"
+    if not ops_path.is_file():
+        return
+
+    try:
+        lines = ops_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+
+    create_ops = {
+        "create",
+        "create_locked",
+        "create_note",
+    }
+    rename_ops = {
+        "rename",
+        "rename_ext",
+        "rename_locked",
+    }
+
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        op = rec.get("op")
+        rel = rec.get("rel_path")
+        if not isinstance(op, str) or not isinstance(rel, str):
+            continue
+
+        if op in create_ops:
+            # Remove files the simulator created (not manifest originals).
+            if rel in manifest_files:
+                continue
+            _safe_unlink_rel(p, rel)
+        elif op in rename_ops:
+            _, new_rel = _parse_rename_paths(rel, rec.get("new_rel_path"))
+            if new_rel:
+                _safe_unlink_rel(p, new_rel)
+            # Old path is restored from backup below (content may be stale/missing).
+        # edit / overwrite / rewrite / delete: repaired by copying from backup
+
+
 def cmd_restore(dir_arg: str) -> int:
     p = _exit_validate(dir_arg)
     require_marker(p)
@@ -832,28 +949,40 @@ def cmd_restore(dir_arg: str) -> int:
 
     manifest = _load_manifest(s)
     files: dict[str, Any] = manifest.get("files", {})
+    manifest_rels = set(files.keys())
     backup_root = s / "backup"
+
+    # 1) Undo recorded creates/renames (safe to run twice).
+    _undo_ops(p, s, manifest_rels)
+
+    # 2) Remove known simulator artifacts the modes create.
+    note = p / README_NOTE
+    if note.is_file():
+        note.unlink()
+
+    for ld in manifest.get("legit_dirs", [LEGIT_WORKLOAD_DIR]):
+        try:
+            lp = safe_join(p, ld)
+        except ValueError:
+            continue
+        if lp.is_dir():
+            shutil.rmtree(lp, ignore_errors=True)
+    # Always clear the standard legit folder if present
+    legit = p / LEGIT_WORKLOAD_DIR
+    if legit.is_dir():
+        shutil.rmtree(legit, ignore_errors=True)
+
+    # Stray .locked / .mixed left by ransomware or mixed (idempotent).
+    for f in list(p.rglob("*.locked")) + list(p.rglob("*.mixed")):
+        if f.is_file() and f.name != MARKER_NAME:
+            f.unlink(missing_ok=True)
 
     restored = 0
     verified = 0
     failures = 0
 
-    # Remove note
-    note = p / README_NOTE
-    if note.is_file():
-        note.unlink()
-
-    # Restore every manifest entry
+    # 3) Copy every manifest file back from S/backup and verify SHA-256.
     for rel, meta in files.items():
-        # Remove .locked variants
-        locked = safe_join(p, rel + ".locked")
-        if locked.is_file():
-            locked.unlink()
-        mixed = safe_join(p, rel + ".mixed")
-        if mixed.is_file():
-            mixed.unlink()
-
-        # Also remove same-stem renames from normal mode if present
         path = safe_join(p, rel)
         backup_src = backup_root / Path(rel)
         if not backup_src.is_file():
@@ -862,16 +991,10 @@ def cmd_restore(dir_arg: str) -> int:
             continue
 
         path.parent.mkdir(parents=True, exist_ok=True)
-        # If a rename left a different file, remove locked/mixed; restore original path
         if path.exists() and path.is_file():
             path.unlink()
-        # Clean renamed siblings (stem_renamed.ext) from normal mode
-        parent = path.parent
-        stem = path.stem
-        ext = path.suffix
-        for sibling in parent.glob(f"{stem}_renamed{ext}"):
-            if sibling.is_file():
-                sibling.unlink()
+        elif path.exists() and path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
 
         shutil.copy2(backup_src, path)
         restored += 1
@@ -884,47 +1007,7 @@ def cmd_restore(dir_arg: str) -> int:
             failures += 1
             print(f"VERIFY FAIL: {rel}", file=sys.stderr)
 
-    # Delete legit_workload and tracked legit dirs
-    for ld in manifest.get("legit_dirs", []):
-        try:
-            lp = safe_join(p, ld)
-        except ValueError:
-            continue
-        if lp.is_dir():
-            shutil.rmtree(lp)
-
-    # Remove extra created files not in manifest (under known folders)
-    known = set(files.keys())
-    known_names = {MARKER_NAME}
-    for folder in ("docs", "logs", "data", "misc"):
-        d = p / folder
-        if not d.is_dir():
-            continue
-        for f in d.rglob("*"):
-            if not f.is_file():
-                continue
-            try:
-                rel = f.relative_to(p).as_posix()
-            except ValueError:
-                continue
-            if rel in known or f.name in known_names:
-                continue
-            # Extra: normal_created_*, *.locked, *.mixed, README
-            if (
-                f.name.startswith("normal_created_")
-                or f.name.endswith(".locked")
-                or f.name.endswith(".mixed")
-                or f.name == README_NOTE
-            ):
-                f.unlink(missing_ok=True)
-
-    # Catch any remaining .locked / note at top level
-    for f in p.rglob("*.locked"):
-        if f.is_file():
-            f.unlink(missing_ok=True)
-    if (p / README_NOTE).exists():
-        (p / README_NOTE).unlink()
-
+    # Marker must remain untouched; never delete it here.
     print(f"{restored} files restored, {verified} verified, {failures} failures")
     return 0 if failures == 0 else 1
 

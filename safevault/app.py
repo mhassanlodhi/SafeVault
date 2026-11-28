@@ -1,4 +1,14 @@
-"""SafeVault application orchestration (monitor + engine thread)."""
+"""SafeVault application orchestration (monitor + engine thread).
+
+The engine thread never prints and never writes to stdout/stderr. Status and
+alert payloads go to the bounded ui_queue; the CLI (main thread) is the only
+place that prints them. Logging from this thread is safe only when the root
+logger uses a QueueHandler, which the CLI installs.
+
+A paused consumer must not score a burst against the wall clock. Events are
+handled in timestamp order, and each missed tick is closed at that tick's
+own timestamp before a later event is added.
+"""
 
 from __future__ import annotations
 
@@ -23,6 +33,10 @@ from safevault.storage import Storage, verify_log
 logger = logging.getLogger(__name__)
 
 _UI_QUEUE_MAX = 1000
+# Warn when the event being processed is this far behind the wall clock.
+_LAG_WARN_AFTER = 5.0
+# Availability: do not spam the log queue if the consumer stays behind.
+_LAG_WARN_EVERY = 30.0
 
 
 class SafeVaultApp:
@@ -60,6 +74,12 @@ class SafeVaultApp:
         self._events_total = 0
         self._last_chain_hash = "0" * 64
         self._event_buffer: list = []
+        # ts of the raw event the engine is inside, or None when idle.
+        # The CLI thread reads this; attribute assignment is atomic under the GIL.
+        self._processing_ts: float | None = None
+        self._last_lag_warn = 0.0
+        # Timestamp of the last event actually added to the window.
+        self._last_event_ts: float | None = None
 
     def start(self) -> None:
         if self._active:
@@ -92,6 +112,9 @@ class SafeVaultApp:
         self._events_total = 0
         self._level = "LOW"
         self._score = 0.0
+        self._processing_ts = None
+        self._last_lag_warn = 0.0
+        self._last_event_ts = None
         self._active = True
 
         self.monitor.start()
@@ -102,7 +125,11 @@ class SafeVaultApp:
         logger.info("SafeVault started on %s (data=%s)", self.protected_dir, self.data_dir)
 
     def _push_ui(self, msg: dict) -> None:
-        """Push to ui_queue; drop oldest on overflow."""
+        """Push to ui_queue; drop oldest on overflow.
+
+        SECURITY (availability): the UI queue is bounded. A slow dashboard
+        must not stall detection, so the oldest status/event is discarded.
+        """
         try:
             self.ui_queue.put_nowait(msg)
         except queue.Full:
@@ -125,7 +152,217 @@ class SafeVaultApp:
         except Exception:  # noqa: BLE001
             logger.exception("Failed to insert events batch")
 
+    def _note_lag(self, event_ts: float) -> None:
+        """Record how far behind the wall clock this event is, and warn sparsely."""
+        self._processing_ts = event_ts
+        now = time.time()
+        lag = now - event_ts
+        if lag > _LAG_WARN_AFTER and (now - self._last_lag_warn) >= _LAG_WARN_EVERY:
+            self._last_lag_warn = now
+            logger.warning(
+                "Engine lag %.1fs exceeds %.0fs (event ts=%.3f); detection continues",
+                lag,
+                _LAG_WARN_AFTER,
+                event_ts,
+            )
+
+    def _engine_lag_seconds(self) -> float:
+        """Wall clock minus the timestamp of the event being processed, or 0 if idle."""
+        ts = self._processing_ts
+        if ts is None:
+            return 0.0
+        return max(0.0, time.time() - ts)
+
+    def _take_raw_batch(self, timeout: float) -> list:
+        """Return queued raw events, oldest timestamp first.
+
+        Blocks up to *timeout* for the first item, then drains whatever else
+        is already queued (non-blocking). Sorting keeps a backlog in event
+        order so a late burst is scored in the window where it happened.
+        """
+        assert self.raw_queue is not None
+        try:
+            first = self.raw_queue.get(timeout=timeout)
+        except queue.Empty:
+            return []
+        batch = [first]
+        while True:
+            try:
+                batch.append(self.raw_queue.get_nowait())
+            except queue.Empty:
+                break
+
+        def _ts(item: object) -> float:
+            try:
+                return float(item[0])  # type: ignore[index]
+            except (TypeError, ValueError, IndexError):
+                return 0.0
+
+        batch.sort(key=_ts)
+        return batch
+
+    def _evaluate(self, tick_ts: float) -> None:
+        """Score the sliding window as of *tick_ts* and persist that snapshot.
+
+        *tick_ts* is the tick boundary (event time) while catching up a
+        backlog, and the wall clock when the queue is idle. Window rows and
+        alerts store this value, not "now", so a delayed burst keeps the
+        time it actually happened.
+        """
+        assert self.window is not None
+        assert self.detector is not None
+        assert self.alerts is not None
+        assert self.storage is not None
+        try:
+            self.window.prune(tick_ts)
+            features = self.window.compute(tick_ts)
+            assessment = self.detector.score(features)
+            self._level = assessment.level
+            self._score = assessment.score
+
+            if features.n_events > 0 or features.canary_hit:
+                reasons = [i.reason for i in assessment.indicators]
+                # Store window row only if n_events > 0 (contract)
+                if features.n_events > 0:
+                    self.storage.insert_window(
+                        tick_ts,
+                        features.n_events,
+                        features.unique_files,
+                        json.dumps(asdict(features)),
+                        assessment.score,
+                        assessment.level,
+                        json.dumps(reasons),
+                    )
+
+                alert = self.alerts.process(assessment, features, tick_ts)
+                if alert is not None:
+                    payload = {
+                        "ts": alert.ts,
+                        "level": alert.level,
+                        "score": alert.score,
+                        "files_affected": alert.files_affected,
+                        "events_affected": alert.events_affected,
+                        "window_start": alert.window_start,
+                        "window_end": alert.window_end,
+                        "reasons": alert.reasons,
+                        "canary_hit": alert.canary_hit,
+                    }
+                    self.storage.insert_alert(payload)
+                    self._last_chain_hash = self.storage.chain.last_hash
+                    self._push_ui({"type": "alert", "data": payload})
+
+            self._push_ui({"type": "status", "data": self.status()})
+            self._flush_events()
+        except Exception:  # noqa: BLE001
+            logger.exception("Error in engine tick at ts=%.3f", tick_ts)
+
+    def _advance_to_event(self, next_tick: float, event_ts: float, tick: float) -> float:
+        """Close every tick at or before *event_ts*, then return the next open one.
+
+        Walking tick-by-tick scores each burst in its own window. Once the
+        open window can no longer contain an event we already accepted, the
+        remaining gap is skipped: one far-future timestamp must not spin the
+        engine (availability).
+        """
+        if tick <= 0 or event_ts < next_tick:
+            return next_tick
+
+        window = float(self.cfg.get("window_seconds", 10))
+        # Bound the walk. A corrupt timestamp cannot stall detection.
+        max_steps = int(window / tick) + 5
+        steps = 0
+        while event_ts >= next_tick and steps < max_steps:
+            if self._stop.is_set():
+                return next_tick
+            last_ts = self._last_event_ts
+            # Further boundaries would score an empty window. Jump them.
+            if last_ts is not None and next_tick > last_ts + window:
+                break
+            if last_ts is None and steps > 0:
+                break
+            self._evaluate(next_tick)
+            next_tick += tick
+            steps += 1
+
+        if event_ts >= next_tick:
+            jump = int((event_ts - next_tick) / tick)
+            next_tick += jump * tick
+            if event_ts >= next_tick:
+                next_tick += tick
+        return next_tick
+
+    def _ingest_raw(self, item: object, next_tick: float, tick: float, batch_size: int) -> float:
+        """Add one raw event, closing any missed ticks first. Returns next_tick."""
+        assert self.enricher is not None
+        assert self.canaries is not None
+        assert self.window is not None
+        try:
+            ts, raw_type, src, dest = item  # type: ignore[misc]
+            ts = float(ts)
+        except (TypeError, ValueError):
+            logger.exception("Malformed raw event %r", item)
+            return next_tick
+
+        self._note_lag(ts)
+        # Before an event at or past the boundary is added, score each missed
+        # tick so the events already in the window keep their own timestamps.
+        next_tick = self._advance_to_event(next_tick, ts, tick)
+        try:
+            ev = self.enricher.enrich(raw_type, src, dest, ts)
+            if ev is not None:
+                if self.canaries.is_trigger(raw_type, src, dest):
+                    ev.is_canary = True
+                self.window.add(ev)
+                self._last_event_ts = ev.ts
+                self._event_buffer.append(ev)
+                self._events_total += 1
+                self._push_ui(
+                    {
+                        "type": "event",
+                        "data": {
+                            "ts": ev.ts,
+                            "event_type": ev.event_type,
+                            "path": ev.path,
+                            "is_canary": ev.is_canary,
+                        },
+                    }
+                )
+                if len(self._event_buffer) >= batch_size:
+                    self._flush_events()
+        except Exception:  # noqa: BLE001 — one bad event must never kill the thread
+            logger.exception("Error processing raw event %s", item)
+        return next_tick
+
+    def _idle_tick(self, next_tick: float, tick: float) -> float:
+        """When nothing is queued, tick from the wall clock as before.
+
+        If we are more than one tick behind and events are still sitting in
+        the open window, close those ticks at event time first. Otherwise a
+        burst that ended just before the boundary would be scored at "now"
+        and fall out of a 10s window after a long stall.
+        """
+        self._processing_ts = None
+        now = time.time()
+        if now < next_tick or tick <= 0:
+            return next_tick
+
+        if (now - next_tick) > tick and self._last_event_ts is not None:
+            window = float(self.cfg.get("window_seconds", 10))
+            horizon = min(now, self._last_event_ts + window)
+            if horizon >= next_tick:
+                next_tick = self._advance_to_event(next_tick, horizon, tick)
+
+        if now >= next_tick:
+            scheduled = now
+            next_tick = now + tick
+            self._evaluate(scheduled)
+        return next_tick
+
     def _engine_loop(self) -> None:
+        # SECURITY: this thread must never print or write stdout/stderr.
+        # A paused console (PowerShell text selection) blocks the writer.
+        # Alerts and status travel on ui_queue; log records travel on the
+        # CLI's QueueHandler. Either queue absorbs a slow consumer.
         assert self.raw_queue is not None
         assert self.enricher is not None
         assert self.canaries is not None
@@ -141,91 +378,20 @@ class SafeVaultApp:
 
         while not self._stop.is_set():
             try:
-                try:
-                    item = self.raw_queue.get(timeout=0.2)
-                except queue.Empty:
-                    item = None
-
-                if item is not None:
-                    ts, raw_type, src, dest = item
-                    try:
-                        ev = self.enricher.enrich(raw_type, src, dest, ts)
-                        if ev is not None:
-                            if self.canaries.is_trigger(raw_type, src, dest):
-                                ev.is_canary = True
-                            self.window.add(ev)
-                            self._event_buffer.append(ev)
-                            self._events_total += 1
-                            self._push_ui(
-                                {
-                                    "type": "event",
-                                    "data": {
-                                        "ts": ev.ts,
-                                        "event_type": ev.event_type,
-                                        "path": ev.path,
-                                        "is_canary": ev.is_canary,
-                                    },
-                                }
-                            )
-                            if len(self._event_buffer) >= batch_size:
-                                self._flush_events()
-                    except Exception:  # noqa: BLE001 — one bad event must never kill the thread
-                        logger.exception("Error processing raw event %s", item)
-
-                now = time.time()
-                if now >= next_tick:
-                    next_tick = now + tick
-                    try:
-                        self.window.prune(now)
-                        features = self.window.compute(now)
-                        assessment = self.detector.score(features)
-                        self._level = assessment.level
-                        self._score = assessment.score
-
-                        if features.n_events > 0 or features.canary_hit:
-                            reasons = [i.reason for i in assessment.indicators]
-                            # Store window row only if n_events > 0 (contract)
-                            if features.n_events > 0:
-                                self.storage.insert_window(
-                                    now,
-                                    features.n_events,
-                                    features.unique_files,
-                                    json.dumps(asdict(features)),
-                                    assessment.score,
-                                    assessment.level,
-                                    json.dumps(reasons),
-                                )
-
-                            alert = self.alerts.process(assessment, features, now)
-                            if alert is not None:
-                                payload = {
-                                    "ts": alert.ts,
-                                    "level": alert.level,
-                                    "score": alert.score,
-                                    "files_affected": alert.files_affected,
-                                    "events_affected": alert.events_affected,
-                                    "window_start": alert.window_start,
-                                    "window_end": alert.window_end,
-                                    "reasons": alert.reasons,
-                                    "canary_hit": alert.canary_hit,
-                                }
-                                self.storage.insert_alert(payload)
-                                self._last_chain_hash = self.storage.chain.last_hash
-                                self._push_ui({"type": "alert", "data": payload})
-
-                        self._push_ui(
-                            {
-                                "type": "status",
-                                "data": self.status(),
-                            }
-                        )
-                        self._flush_events()
-                    except Exception:  # noqa: BLE001
-                        logger.exception("Error in engine tick")
-
-            except Exception:  # noqa: BLE001 — outer guard for the whole loop body
+                batch = self._take_raw_batch(0.2)
+                if batch:
+                    for item in batch:
+                        if self._stop.is_set():
+                            break
+                        next_tick = self._ingest_raw(item, next_tick, tick, batch_size)
+                else:
+                    next_tick = self._idle_tick(next_tick, tick)
+            except Exception:  # noqa: BLE001 — one failure must not kill detection
                 logger.exception("Unhandled engine loop error")
+                if self._stop.wait(0.2):
+                    break
 
+        self._processing_ts = None
         self._flush_events()
 
     def stop(self) -> None:
@@ -265,6 +431,7 @@ class SafeVaultApp:
             "score": self._score,
             "events_total": self._events_total,
             "dropped_events": dropped,
+            "engine_lag_seconds": self._engine_lag_seconds(),
             "recent_alerts": recent_count,
         }
 
