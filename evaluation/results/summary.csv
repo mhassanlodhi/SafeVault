@@ -1,5 +1,9 @@
 scenario,runs,detection_rate,false_positive_rate,mean_detection_time_s,max_detection_time_s,mean_files_before_detection,mean_events_analyzed,mean_max_score
-normal,5,,0.0,,,,13,4.5
-ransomware,5,1.0,,1.5773,1.588,104.8,452.4,100.0
-mixed,5,0.0,,,,,35,12.61
+normal,5,,0.0,,,,13,4.67
+ransomware,5,1.0,,1.9456,1.9573,138.8,452,100.0
+mixed,5,0.0,,,,,35,12.6
 legit,5,,0.0,,,,1360,52.88
+ransomware_rate20,3,1.0,,2.93,2.9395,111.33,152,100.0
+ransomware_rate10,3,1.0,,4.004,4.1057,77.33,152,98.5
+ransomware_rate5,3,1.0,,7.2218,7.3913,72,152,90.12
+ransomware_rate2,3,0.0,,,,,152,41.88

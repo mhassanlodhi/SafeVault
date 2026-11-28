@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -35,49 +34,47 @@ def test_rejects_file(tmp_path: Path) -> None:
 
 
 def test_rejects_symlink_or_junction(tmp_path: Path) -> None:
+    """Reject a junction itself and a path whose parent is a junction.
+
+    The child exists through the junction, so resolving first would follow
+    the link and accept a normal directory. The check must name the junction.
+    """
+    normal = tmp_path / "normal_dir"
+    normal.mkdir()
+    accepted = validate_protected_dir(normal)
+    assert accepted.is_dir()
+
     target = tmp_path / "real_dir"
     target.mkdir()
+    (target / "child").mkdir()
     link = tmp_path / "link_dir"
 
-    created = False
-    if sys.platform == "win32":
-        # Junction does not require admin; symlink may.
-        result = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
-            capture_output=True,
-            text=True,
+    # Junction does not require admin. Argument list, never shell=True.
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        pytest.skip(
+            "mklink failed: " + (result.stderr or result.stdout or "").strip()
         )
-        created = result.returncode == 0 and link.exists()
-        if not created:
-            try:
-                link.symlink_to(target, target_is_directory=True)
-                created = True
-            except OSError:
-                created = False
-    else:
-        try:
-            link.symlink_to(target, target_is_directory=True)
-            created = True
-        except OSError:
-            created = False
-
-    if not created:
-        pytest.skip("OS cannot create symlink/junction in this environment")
 
     assert is_reparse_point(link) is True
-    # validate_protected_dir calls Path.resolve(strict=True) before the
-    # reparse check, which follows junctions to the real target. If the
-    # resolved path is no longer a reparse point, rejection cannot fire
-    # (source bug — listed in TODO; do not edit pathsafety here).
-    resolved = Path(link).resolve(strict=True)
-    if is_reparse_point(resolved):
-        with pytest.raises(ValueError, match="symlink|reparse"):
-            validate_protected_dir(link)
-    else:
-        pytest.skip(
-            "validate_protected_dir follows reparse via resolve(); "
-            "leaf check sees the target (see TODO)"
-        )
+
+    with pytest.raises(ValueError, match="symlink/reparse point not allowed") as exc:
+        validate_protected_dir(link)
+    assert str(link) in str(exc.value)
+
+    # Parent is the junction; the leaf is a real directory behind it.
+    via_parent = link / "child"
+    with pytest.raises(ValueError, match="symlink/reparse point not allowed") as exc_parent:
+        validate_protected_dir(via_parent)
+    assert str(exc_parent.value).endswith(str(link))
+
+    with pytest.raises(ValueError, match="symlink/reparse point not allowed") as exc_data:
+        validate_data_dir(link, accepted)
+    assert str(link) in str(exc_data.value)
 
 
 def test_rejects_data_dir_inside_protected(tmp_path: Path) -> None:

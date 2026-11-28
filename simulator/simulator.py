@@ -662,13 +662,19 @@ def mode_mixed(
     rng: random.Random,
     ops_path: Path,
 ) -> int:
-    """Borderline activity over ~20 seconds — may or may not alert."""
+    """Borderline activity over ~20 seconds — may or may not alert.
+
+    Writes S/first_malicious_ts.txt once, immediately before the first
+    modify, rename, or delete, using the same flush+fsync helper as
+    ransomware mode so a detection time can be computed if mixed alerts.
+    """
     rels = [r for r in _list_manifest_rels(manifest) if safe_join(p, r).is_file()]
     if not rels:
         print("mixed: no files to operate on")
         return 0
 
     touched = 0
+    first_ts_written = False
     # Spread over ~20 seconds
     total_ops = min(20, len(rels)) + min(10, len(rels)) + min(5, len(rels))
     delay = 20.0 / max(total_ops, 1)
@@ -679,6 +685,11 @@ def mode_mixed(
             print("STOP_SIM detected; exiting early")
             return touched
         path = safe_join(p, rel)
+        # Write first_malicious_ts once, immediately before the first
+        # modify/rename/delete (same flush+fsync path as ransomware mode).
+        if not first_ts_written:
+            _write_first_malicious_ts(s)
+            first_ts_written = True
         with open(path, "a", encoding="utf-8", errors="ignore") as f:
             f.write(f"\nmixed-edit {time.time()}\n")
         append_ops(ops_path, "edit", rel)
@@ -695,6 +706,9 @@ def mode_mixed(
         dest = safe_join(p, new_rel)
         if dest.exists():
             continue
+        if not first_ts_written:
+            _write_first_malicious_ts(s)
+            first_ts_written = True
         src.rename(dest)
         append_ops(ops_path, "rename_ext", rel, new_rel_path=new_rel)
         touched += 1
@@ -706,6 +720,9 @@ def mode_mixed(
         if stop_requested(p):
             return touched
         src = safe_join(p, rel)
+        if not first_ts_written:
+            _write_first_malicious_ts(s)
+            first_ts_written = True
         src.unlink()
         append_ops(ops_path, "delete", rel)
         touched += 1

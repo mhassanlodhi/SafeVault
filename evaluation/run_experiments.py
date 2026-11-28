@@ -26,7 +26,17 @@ if str(ROOT) not in sys.path:
 from safevault.app import SafeVaultApp  # noqa: E402
 
 SIMULATOR = ROOT / "simulator" / "simulator.py"
-SCENARIOS = ("normal", "ransomware", "mixed", "legit")
+# Original workloads. Slow-rate ransomware is included in `--scenarios all`.
+BASE_SCENARIOS = ("normal", "ransomware", "mixed", "legit")
+# files/sec. --max-files 60 keeps the slowest (2/s) near 30-40 seconds.
+SLOW_RATES: dict[str, int] = {
+    "ransomware_rate20": 20,
+    "ransomware_rate10": 10,
+    "ransomware_rate5": 5,
+    "ransomware_rate2": 2,
+}
+SLOW_MAX_FILES = 60
+SCENARIOS = BASE_SCENARIOS + tuple(SLOW_RATES)
 
 # Ops that count as malicious for files_before_detection (ransomware / mixed).
 _MALICIOUS_OPS = frozenset(
@@ -130,8 +140,65 @@ def _level_rank(level: str) -> int:
     return {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}.get(level, -1)
 
 
+def _is_attack(scenario: str) -> bool:
+    """True when an alert is a detection. Benign scenarios count as false positives."""
+    return scenario in ("ransomware", "mixed") or scenario in SLOW_RATES
+
+
+def _is_ransomware_family(scenario: str) -> bool:
+    """Baseline ransomware plus the slow-rate variants. Mixed is not included."""
+    return scenario == "ransomware" or scenario in SLOW_RATES
+
+
+def _simulator_run_args(protected: Path, scenario: str) -> list[str]:
+    """Build a simulator ``run`` argument list. Never a shell string."""
+    if scenario in SLOW_RATES:
+        return [
+            "run",
+            "--dir",
+            str(protected),
+            "--mode",
+            "ransomware",
+            "--rate",
+            str(SLOW_RATES[scenario]),
+            "--max-files",
+            str(SLOW_MAX_FILES),
+        ]
+    return [
+        "run",
+        "--dir",
+        str(protected),
+        "--mode",
+        scenario,
+        "--rate",
+        "40",
+    ]
+
+
+def _record_restore(protected: Path, row: dict) -> None:
+    """Restore P. A failed restore leaves ``restore_ok`` false and does not raise."""
+    try:
+        restore = _run_sim(["restore", "--dir", str(protected)])
+    except Exception:  # noqa: BLE001
+        # Cleanup in the caller must still run if restore fails.
+        row["restore_ok"] = False
+        return
+    # Exit 0 only with 0 failures; stdout like "N files restored, N verified, 0 failures"
+    row["restore_ok"] = restore.returncode == 0
+    if restore.returncode == 0:
+        out = restore.stdout or ""
+        if "verified" in out and "failures" in out:
+            # e.g. "180 files restored, 180 verified, 0 failures"
+            row["restore_ok"] = "0 failures" in out
+
+
 def run_one(scenario: str, run_idx: int, n_files: int = 180) -> dict:
-    """Execute one scenario run inside a fresh temporary base folder."""
+    """Execute one scenario run inside a fresh temporary base folder.
+
+    Slow scenarios run simulator mode ``ransomware`` at the named rate with
+    ``--max-files 60``. Every other scenario keeps its own mode and rate 40.
+    No alert leaves ``detection_time_s`` blank (the run is not detected).
+    """
     base = Path(tempfile.mkdtemp(prefix=f"sv_eval_{scenario}_{run_idx}_"))
     protected = base / "P"
     data = base / "D"
@@ -151,22 +218,23 @@ def run_one(scenario: str, run_idx: int, n_files: int = 180) -> dict:
         "canary_hit": False,
         "run_duration_s": 0.0,
         "restore_ok": False,
+        # Per-window scores from this run's database, kept for --sweep only.
+        "window_scores": [],
     }
     app: SafeVaultApp | None = None
+    setup_ok = False
     try:
         setup = _run_sim(["setup", "--dir", str(protected), "--files", str(n_files)])
         if setup.returncode != 0:
             raise RuntimeError(f"setup failed: {setup.stderr}")
+        setup_ok = True
 
         app = SafeVaultApp(protected, data_dir=data)
         app.start()
         if not _poll(lambda: app is not None and app.status().get("active"), 10):
             raise RuntimeError("SafeVaultApp did not become active")
 
-        run = _run_sim(
-            ["run", "--dir", str(protected), "--mode", scenario, "--rate", "40"],
-            timeout=300,
-        )
+        run = _run_sim(_simulator_run_args(protected, scenario), timeout=300)
         if run.returncode != 0:
             raise RuntimeError(
                 f"simulator run failed ({scenario}): rc={run.returncode} "
@@ -183,23 +251,28 @@ def run_one(scenario: str, run_idx: int, n_files: int = 180) -> dict:
 
         max_score = 0.0
         max_level = "LOW"
+        window_scores: list[float] = []
         for _, level, score, _canary in alerts:
             if score is not None and float(score) > max_score:
                 max_score = float(score)
             if _level_rank(str(level)) > _level_rank(max_level):
                 max_level = str(level)
         for _, score, level, _fj in windows:
-            if score is not None and float(score) > max_score:
-                max_score = float(score)
+            if score is not None:
+                window_scores.append(float(score))
+                if float(score) > max_score:
+                    max_score = float(score)
             if _level_rank(str(level)) > _level_rank(max_level):
                 max_level = str(level)
 
+        row["window_scores"] = window_scores
         row["max_score"] = round(max_score, 2)
         row["max_level"] = max_level
         row["alert_fired"] = len(alerts) > 0
         row["canary_hit"] = any(bool(c) for _, _, _, c in alerts)
 
-        if scenario in ("ransomware", "mixed") and alerts:
+        # No alert: leave detection_time_s and files_before_detection blank.
+        if _is_attack(scenario) and alerts:
             first_alert_ts = float(alerts[0][0])
             first_mal_path = sim_dir / "first_malicious_ts.txt"
             if first_mal_path.is_file():
@@ -210,22 +283,15 @@ def run_one(scenario: str, run_idx: int, n_files: int = 180) -> dict:
             fbd = _files_before_detection(ops_path, first_alert_ts)
             if fbd is not None:
                 row["files_before_detection"] = fbd
-
-        restore = _run_sim(["restore", "--dir", str(protected)])
-        # Exit 0 only with 0 failures; stdout like "N files restored, N verified, 0 failures"
-        row["restore_ok"] = restore.returncode == 0
-        if restore.returncode == 0:
-            # Prefer explicit verified count when present
-            out = restore.stdout or ""
-            if "verified" in out and "failures" in out:
-                # e.g. "180 files restored, 180 verified, 0 failures"
-                row["restore_ok"] = "0 failures" in out
     finally:
+        # SECURITY: stop the monitor, restore, then delete only this temp base.
         if app is not None:
             try:
                 app.stop()
             except Exception:  # noqa: BLE001
                 pass
+        if setup_ok:
+            _record_restore(protected, row)
         row["run_duration_s"] = round(time.time() - t0, 3)
         shutil.rmtree(base, ignore_errors=True)
 
@@ -253,7 +319,7 @@ def _summarize(rows: list[dict]) -> list[dict]:
         events = [int(r["events_analyzed"]) for r in subset]
         scores = [float(r["max_score"]) for r in subset]
 
-        if scenario in ("ransomware", "mixed"):
+        if _is_attack(scenario):
             rate_name = "detection_rate"
             rate = alerted / n if n else 0.0
         else:
@@ -265,9 +331,7 @@ def _summarize(rows: list[dict]) -> list[dict]:
                 "scenario": scenario,
                 "runs": n,
                 rate_name: round(rate, 4),
-                "detection_rate": round(alerted / n, 4)
-                if scenario in ("ransomware", "mixed")
-                else "",
+                "detection_rate": round(alerted / n, 4) if _is_attack(scenario) else "",
                 "false_positive_rate": round(alerted / n, 4)
                 if scenario in ("normal", "legit")
                 else "",
@@ -287,8 +351,10 @@ def _summarize(rows: list[dict]) -> list[dict]:
 
 def _print_summary(summaries: list[dict]) -> None:
     print("\n=== SafeVault evaluation summary ===")
+    name_w = max((len(str(s["scenario"])) for s in summaries), default=12)
+    name_w = max(name_w, len("scenario"))
     hdr = (
-        f"{'scenario':<12} {'runs':>4} {'det_rate':>8} {'fp_rate':>8} "
+        f"{'scenario':<{name_w}} {'runs':>4} {'det_rate':>8} {'fp_rate':>8} "
         f"{'mean_dt':>8} {'max_dt':>8} {'mean_fbd':>8} {'mean_ev':>8} {'mean_sc':>8}"
     )
     print(hdr)
@@ -297,7 +363,7 @@ def _print_summary(summaries: list[dict]) -> None:
         det = s.get("detection_rate", "")
         fp = s.get("false_positive_rate", "")
         print(
-            f"{s['scenario']:<12} {s['runs']:>4} "
+            f"{s['scenario']:<{name_w}} {s['runs']:>4} "
             f"{str(det):>8} {str(fp):>8} "
             f"{str(s['mean_detection_time_s']):>8} {str(s['max_detection_time_s']):>8} "
             f"{str(s['mean_files_before_detection']):>8} "
@@ -305,26 +371,43 @@ def _print_summary(summaries: list[dict]) -> None:
         )
 
 
+def _window_reaches(row: dict, threshold: float) -> bool:
+    """True when at least one stored window score is at or above ``threshold``."""
+    return any(float(score) >= threshold for score in row.get("window_scores") or [])
+
+
 def run_sweep_from_results(result_rows: list[dict], out_path: Path) -> None:
-    """Optional --sweep: detection vs FP rate across thresholds using max_score."""
+    """Replay stored per-window scores at thresholds 40, 45, ..., 90.
+
+    Scores come from each run's ``windows`` table (captured before the temp
+    data dir is deleted). Detection uses every ransomware and slow-ransomware
+    run. False positives use normal and legit runs. A run counts when at least
+    one window score is at or above the threshold.
+
+    This sweep replays the score only and ignores the family gate
+    (min_families), so it is an approximation.
+    """
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    detected_runs = [r for r in result_rows if _is_ransomware_family(r["scenario"])]
+    benign_runs = [r for r in result_rows if r["scenario"] in ("normal", "legit")]
     with open(out_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(
             f,
             fieldnames=["threshold", "detection_rate", "false_positive_rate"],
         )
         writer.writeheader()
+        # This sweep replays the score only and ignores the family gate
+        # (min_families), so it is an approximation.
         for thr in range(40, 91, 5):
-            det_sc = [r for r in result_rows if r["scenario"] in ("ransomware", "mixed")]
-            fp_sc = [r for r in result_rows if r["scenario"] in ("normal", "legit")]
             det_rate = (
-                sum(1 for r in det_sc if float(r["max_score"]) >= thr) / len(det_sc)
-                if det_sc
+                sum(1 for r in detected_runs if _window_reaches(r, thr))
+                / len(detected_runs)
+                if detected_runs
                 else 0.0
             )
             fp_rate = (
-                sum(1 for r in fp_sc if float(r["max_score"]) >= thr) / len(fp_sc)
-                if fp_sc
+                sum(1 for r in benign_runs if _window_reaches(r, thr)) / len(benign_runs)
+                if benign_runs
                 else 0.0
             )
             writer.writerow(
@@ -338,7 +421,13 @@ def run_sweep_from_results(result_rows: list[dict], out_path: Path) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SafeVault evaluation runner")
-    parser.add_argument("--runs", type=int, default=5, help="Runs per scenario")
+    parser.add_argument("--runs", type=int, default=5, help="Runs per baseline scenario")
+    parser.add_argument(
+        "--slow-runs",
+        type=int,
+        default=3,
+        help="Runs for ransomware_rate20, ransomware_rate10, ransomware_rate5, and ransomware_rate2",
+    )
     parser.add_argument(
         "--out",
         type=str,
@@ -354,7 +443,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--sweep",
         action="store_true",
-        help="Write threshold_sweep.csv from max_score values",
+        help="Replay per-window scores into threshold_sweep.csv (thresholds 40..90 step 5)",
     )
     args = parser.parse_args(argv)
 
@@ -392,15 +481,18 @@ def main(argv: list[str] | None = None) -> int:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for scenario in scenarios:
-            for run_idx in range(1, int(args.runs) + 1):
-                print(f"Running {scenario} run {run_idx}/{args.runs} ...")
+            n_runs = args.slow_runs if scenario in SLOW_RATES else args.runs
+            for run_idx in range(1, int(n_runs) + 1):
+                print(f"Running {scenario} run {run_idx}/{n_runs} ...")
                 row = run_one(scenario, run_idx)
                 rows.append(row)
-                writer.writerow(row)
+                writer.writerow({key: row[key] for key in fieldnames})
                 f.flush()
                 print(
                     f"  alert={row['alert_fired']} level={row['max_level']} "
-                    f"score={row['max_score']} restore_ok={row['restore_ok']} "
+                    f"score={row['max_score']} dt={row['detection_time_s']} "
+                    f"fbd={row['files_before_detection']} "
+                    f"restore_ok={row['restore_ok']} "
                     f"duration={row['run_duration_s']}s"
                 )
 
