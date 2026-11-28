@@ -1,0 +1,32 @@
+{
+  "window_seconds": 10,
+  "tick_seconds": 1,
+  "min_effective_window": 2,
+  "dedupe_ms": 300,
+  "queue_max": 50000,
+  "db_batch_size": 200,
+  "entropy": {
+    "sample_bytes": 65536,
+    "high_threshold": 7.0,
+    "min_jump": 2.0,
+    "max_initial_scan_files": 2000,
+    "max_tracked_files": 50000,
+    "compressed_exts": [".zip",".7z",".rar",".gz",".jpg",".jpeg",".png",".gif",".mp3",".mp4",".mkv",".docx",".xlsx",".pptx",".pdf"]
+  },
+  "indicators": {
+    "entropy_jump":       {"lo": 3,  "hi": 20, "weight": 25},
+    "event_rate":         {"lo": 5,  "hi": 40, "weight": 15},
+    "unique_files":       {"lo": 10, "hi": 60, "weight": 15},
+    "ext_change_renames": {"lo": 3,  "hi": 25, "weight": 15},
+    "deletes":            {"lo": 5,  "hi": 30, "weight": 10},
+    "baseline_deviation": {"lo": 3,  "hi": 20, "weight": 10},
+    "op_mix":             {"lo": 0,  "hi": 1,  "weight": 5},
+    "dir_spread":         {"lo": 2,  "hi": 10, "weight": 5}
+  },
+  "baseline": {"events_per_sec": 0.5},
+  "bonus": {"families_required": 3, "family_min_norm": 0.5, "points": 10},
+  "levels": {"medium": 30, "high": 60, "critical": 85},
+  "alert": {"threshold": 60, "min_families": 2, "family_min_norm": 0.3, "rearm_quiet_seconds": 15},
+  "canary": {"enabled": true, "count": 3, "floor": 70},
+  "ignore": {"names": [".safevault_testdir", "Thumbs.db", "desktop.ini"], "exts": [".tmp~"]}
+}
