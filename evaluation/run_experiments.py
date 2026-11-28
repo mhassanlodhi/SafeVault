@@ -38,17 +38,25 @@ SLOW_RATES: dict[str, int] = {
 SLOW_MAX_FILES = 60
 SCENARIOS = BASE_SCENARIOS + tuple(SLOW_RATES)
 
-# Ops that count as malicious for files_before_detection (ransomware / mixed).
+# Malicious ops: modify, rename, create-of-.locked, delete.
+# One original file is often logged twice (overwrite then rename to
+# "<name>.locked", or create "<name>.locked" then delete the original).
+# Those two paths are one manifest file, not two.
 _MALICIOUS_OPS = frozenset(
     {
-        "overwrite",
+        "overwrite",  # modify in place
+        "edit",  # modify (mixed; normal edits of originals)
+        "rename",
         "rename_locked",
+        "rename_ext",
         "create_locked",
         "delete",
-        "rename_ext",
-        "edit",  # mixed-mode borderline edits
     }
 )
+_RENAME_OPS = frozenset({"rename", "rename_locked", "rename_ext"})
+_LOCKED_SUFFIX = ".locked"
+# Simulator ransom-note op. Not a user file; never counts.
+_NOTE_OP = "create_note"
 
 
 def _run_sim(args: list[str], timeout: float = 300) -> subprocess.CompletedProcess:
@@ -110,11 +118,39 @@ def _query_db(db_path: Path):
         con.close()
 
 
-def _files_before_detection(ops_path: Path, alert_ts: float | None) -> int | None:
-    if alert_ts is None or not ops_path.is_file():
+def _norm_rel(rel: str) -> str:
+    """Normalize a simulator relative path to the manifest's forward-slash form."""
+    return rel.strip().replace("\\", "/")
+
+
+def _load_manifest_keys(manifest_path: Path) -> set[str] | None:
+    """Return original-file keys from S/manifest.json, or None if unreadable.
+
+    The keys of ``files`` are the original relative paths. ``legit_dirs`` and
+    the ransom note are not original files.
+    """
+    if not manifest_path.is_file():
         return None
-    seen: set[str] = set()
-    for line in ops_path.read_text(encoding="utf-8").splitlines():
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    files = data.get("files")
+    if not isinstance(files, dict):
+        return None
+    return {_norm_rel(key) for key in files if isinstance(key, str) and key.strip()}
+
+
+def _load_ops(ops_path: Path) -> list[dict]:
+    """Return parsed S/ops.jsonl records. Blank and malformed lines are skipped."""
+    try:
+        text = ops_path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    records: list[dict] = []
+    for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -122,18 +158,134 @@ def _files_before_detection(ops_path: Path, alert_ts: float | None) -> int | Non
             rec = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if rec.get("op") not in _MALICIOUS_OPS:
+        if isinstance(rec, dict):
+            records.append(rec)
+    return records
+
+
+def _rename_back_map(records: list[dict]) -> dict[str, str]:
+    """Map a rename's new relative path back to its old relative path.
+
+    Current records store ``rel_path`` (old) and ``new_rel_path`` (new).
+    Older records stored ``old->new`` in ``rel_path`` alone.
+    """
+    back: dict[str, str] = {}
+    for rec in records:
+        rel = rec.get("rel_path")
+        new_rel = rec.get("new_rel_path")
+        op = rec.get("op")
+        if isinstance(rel, str) and isinstance(new_rel, str):
+            old, new = rel, new_rel
+        elif op in _RENAME_OPS and isinstance(rel, str) and "->" in rel:
+            old, new = rel.split("->", 1)
+        else:
+            continue
+        old_n = _norm_rel(old)
+        new_n = _norm_rel(new)
+        if old_n and new_n:
+            back[new_n] = old_n
+    return back
+
+
+def _original_manifest_path(
+    path: str,
+    rename_back: dict[str, str],
+    manifest_keys: set[str],
+) -> str | None:
+    """Map one ops path to a manifest key, or None if it is not an original file.
+
+    Follow rename pairs (new name -> old name) first. If the result is still
+    not a manifest key, strip one trailing ``.locked`` (create-of-.locked has
+    no rename pair; the log stores ``<name>.locked`` as ``rel_path``).
+    """
+    current = _norm_rel(path)
+    seen: set[str] = set()
+    while current in rename_back and current not in seen:
+        seen.add(current)
+        current = rename_back[current]
+    if current in manifest_keys:
+        return current
+    if current.endswith(_LOCKED_SUFFIX):
+        stripped = current[: -len(_LOCKED_SUFFIX)]
+        if stripped in manifest_keys:
+            return stripped
+    return None
+
+
+def _paths_in_record(rec: dict) -> list[str]:
+    """Relative paths named by one ops record (old and new, when both exist)."""
+    rel = rec.get("rel_path")
+    new_rel = rec.get("new_rel_path")
+    paths: list[str] = []
+    if isinstance(rel, str) and isinstance(new_rel, str):
+        paths.extend((rel, new_rel))
+    elif isinstance(rel, str) and "->" in rel:
+        old, new = rel.split("->", 1)
+        paths.extend((old, new))
+    elif isinstance(rel, str):
+        paths.append(rel)
+    elif isinstance(new_rel, str):
+        paths.append(new_rel)
+    return paths
+
+
+def _originals_touched(
+    records: list[dict],
+    manifest_keys: set[str],
+    alert_ts: float | None,
+) -> tuple[set[str], set[str]]:
+    """Return ``(targeted, lost_before_alert)`` as sets of manifest keys.
+
+    ``targeted`` is every original file with a malicious op by the end of the
+    run. ``lost_before_alert`` is the subset whose op timestamp is
+    ``<= alert_ts``. It stays empty when ``alert_ts`` is None.
+
+    The ransom note and paths that do not map to a manifest key are ignored.
+    Overwrite-plus-rename and create-.locked-plus-delete therefore count once.
+    """
+    rename_back = _rename_back_map(records)
+    targeted: set[str] = set()
+    before: set[str] = set()
+    for rec in records:
+        op = rec.get("op")
+        if op == _NOTE_OP or op not in _MALICIOUS_OPS:
             continue
         ts = rec.get("ts")
-        rel = rec.get("rel_path")
-        if not isinstance(ts, (int, float)) or not isinstance(rel, str):
+        # bool is a subclass of int; a JSON boolean is not a timestamp.
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
             continue
-        if ts <= alert_ts:
-            seen.add(rel)
-            new_rel = rec.get("new_rel_path")
-            if isinstance(new_rel, str):
-                seen.add(new_rel)
-    return len(seen)
+        original: str | None = None
+        for path in _paths_in_record(rec):
+            original = _original_manifest_path(path, rename_back, manifest_keys)
+            if original is not None:
+                break
+        if original is None:
+            continue
+        targeted.add(original)
+        if alert_ts is not None and ts <= alert_ts:
+            before.add(original)
+    return targeted, before
+
+
+def _attack_file_counts(
+    manifest_path: Path,
+    ops_path: Path,
+    alert_ts: float | None,
+) -> tuple[int, int, int | None] | None:
+    """Return ``(files_total, files_targeted, files_before_detection)``.
+
+    ``files_before_detection`` is None when there is no alert or the op log
+    is missing (the loss is unknown, not zero). ``files_total`` is the number
+    of keys in ``manifest["files"]``.
+    """
+    keys = _load_manifest_keys(manifest_path)
+    if keys is None:
+        return None
+    if not ops_path.is_file():
+        return (len(keys), 0, None)
+    targeted, before = _originals_touched(_load_ops(ops_path), keys, alert_ts)
+    lost: int | None = len(before) if alert_ts is not None else None
+    return (len(keys), len(targeted), lost)
 
 
 def _level_rank(level: str) -> int:
@@ -197,7 +349,9 @@ def run_one(scenario: str, run_idx: int, n_files: int = 180) -> dict:
 
     Slow scenarios run simulator mode ``ransomware`` at the named rate with
     ``--max-files 60``. Every other scenario keeps its own mode and rate 40.
-    No alert leaves ``detection_time_s`` blank (the run is not detected).
+    No alert leaves ``detection_time_s``, ``files_before_detection``, and
+    ``pct_of_targeted_lost`` blank (the run is not detected). ``files_total``
+    and ``files_targeted`` are still recorded from the manifest and op log.
     """
     base = Path(tempfile.mkdtemp(prefix=f"sv_eval_{scenario}_{run_idx}_"))
     protected = base / "P"
@@ -214,6 +368,9 @@ def run_one(scenario: str, run_idx: int, n_files: int = 180) -> dict:
         "max_score": 0.0,
         "detection_time_s": "",
         "files_before_detection": "",
+        "files_total": "",
+        "files_targeted": "",
+        "pct_of_targeted_lost": "",
         "events_analyzed": 0,
         "canary_hit": False,
         "run_duration_s": 0.0,
@@ -271,18 +428,34 @@ def run_one(scenario: str, run_idx: int, n_files: int = 180) -> dict:
         row["alert_fired"] = len(alerts) > 0
         row["canary_hit"] = any(bool(c) for _, _, _, c in alerts)
 
-        # No alert: leave detection_time_s and files_before_detection blank.
+        # No alert: leave detection_time_s, files_before_detection, and
+        # pct_of_targeted_lost blank. files_total / files_targeted do not
+        # depend on an alert.
+        alert_ts: float | None = None
         if _is_attack(scenario) and alerts:
             first_alert_ts = float(alerts[0][0])
+            alert_ts = first_alert_ts
             first_mal_path = sim_dir / "first_malicious_ts.txt"
             if first_mal_path.is_file():
                 first_mal = float(first_mal_path.read_text(encoding="utf-8").strip())
                 row["detection_time_s"] = round(first_alert_ts - first_mal, 4)
-            # If mixed wrote no first_malicious_ts, leave blank
-            ops_path = sim_dir / "ops.jsonl"
-            fbd = _files_before_detection(ops_path, first_alert_ts)
+            # If mixed wrote no first_malicious_ts, leave detection_time_s blank
+
+        counts = _attack_file_counts(
+            sim_dir / "manifest.json",
+            sim_dir / "ops.jsonl",
+            alert_ts,
+        )
+        if counts is not None:
+            files_total, files_targeted, fbd = counts
+            row["files_total"] = files_total
+            row["files_targeted"] = files_targeted
             if fbd is not None:
                 row["files_before_detection"] = fbd
+                if files_targeted > 0:
+                    row["pct_of_targeted_lost"] = round(
+                        fbd / files_targeted * 100, 2
+                    )
     finally:
         # SECURITY: stop the monitor, restore, then delete only this temp base.
         if app is not None:
@@ -316,6 +489,11 @@ def _summarize(rows: list[dict]) -> list[dict]:
             for r in subset
             if r["files_before_detection"] != "" and r["files_before_detection"] is not None
         ]
+        pct_lost = [
+            float(r["pct_of_targeted_lost"])
+            for r in subset
+            if r["pct_of_targeted_lost"] != "" and r["pct_of_targeted_lost"] is not None
+        ]
         events = [int(r["events_analyzed"]) for r in subset]
         scores = [float(r["max_score"]) for r in subset]
 
@@ -342,6 +520,9 @@ def _summarize(rows: list[dict]) -> list[dict]:
                 "mean_files_before_detection": round(statistics.mean(fbd), 2)
                 if fbd
                 else "",
+                "mean_pct_of_targeted_lost": round(statistics.mean(pct_lost), 2)
+                if pct_lost
+                else "",
                 "mean_events_analyzed": round(statistics.mean(events), 2) if events else "",
                 "mean_max_score": round(statistics.mean(scores), 2) if scores else "",
             }
@@ -349,26 +530,58 @@ def _summarize(rows: list[dict]) -> list[dict]:
     return summaries
 
 
+def _summary_table_lines(summaries: list[dict]) -> list[str]:
+    """Build the summary table. Blank cells keep their column width.
+
+    A missing detection time or loss percentage is an empty cell, not a
+    dropped column. Widths come from the header and every row, so a long
+    value cannot push the next column out of line.
+    """
+    # Printed headers are short; CSV columns keep the full metric names.
+    # mean_pct is mean_pct_of_targeted_lost.
+    columns: list[tuple[str, str, str]] = [
+        ("scenario", "scenario", "<"),
+        ("runs", "runs", ">"),
+        ("det_rate", "detection_rate", ">"),
+        ("fp_rate", "false_positive_rate", ">"),
+        ("mean_dt", "mean_detection_time_s", ">"),
+        ("max_dt", "max_detection_time_s", ">"),
+        ("mean_fbd", "mean_files_before_detection", ">"),
+        ("mean_pct", "mean_pct_of_targeted_lost", ">"),
+        ("mean_ev", "mean_events_analyzed", ">"),
+        ("mean_sc", "mean_max_score", ">"),
+    ]
+
+    def text_of(row: dict, key: str) -> str:
+        value = row.get(key, "")
+        if value is None:
+            return ""
+        return str(value)
+
+    widths = [len(header) for header, _key, _align in columns]
+    for row in summaries:
+        for index, (_header, key, _align) in enumerate(columns):
+            widths[index] = max(widths[index], len(text_of(row, key)))
+
+    def render(cells: list[str]) -> str:
+        parts: list[str] = []
+        for cell, width, (_header, _key, align) in zip(cells, widths, columns):
+            parts.append(f"{cell:{align}{width}}")
+        return " ".join(parts)
+
+    header = render([name for name, _key, _align in columns])
+    lines = [header, "-" * len(header)]
+    for row in summaries:
+        lines.append(
+            render([text_of(row, key) for _name, key, _align in columns])
+        )
+    return lines
+
+
 def _print_summary(summaries: list[dict]) -> None:
     print("\n=== SafeVault evaluation summary ===")
-    name_w = max((len(str(s["scenario"])) for s in summaries), default=12)
-    name_w = max(name_w, len("scenario"))
-    hdr = (
-        f"{'scenario':<{name_w}} {'runs':>4} {'det_rate':>8} {'fp_rate':>8} "
-        f"{'mean_dt':>8} {'max_dt':>8} {'mean_fbd':>8} {'mean_ev':>8} {'mean_sc':>8}"
-    )
-    print(hdr)
-    print("-" * len(hdr))
-    for s in summaries:
-        det = s.get("detection_rate", "")
-        fp = s.get("false_positive_rate", "")
-        print(
-            f"{s['scenario']:<{name_w}} {s['runs']:>4} "
-            f"{str(det):>8} {str(fp):>8} "
-            f"{str(s['mean_detection_time_s']):>8} {str(s['max_detection_time_s']):>8} "
-            f"{str(s['mean_files_before_detection']):>8} "
-            f"{str(s['mean_events_analyzed']):>8} {str(s['mean_max_score']):>8}"
-        )
+    for line in _summary_table_lines(summaries):
+        print(line)
 
 
 def _window_reaches(row: dict, threshold: float) -> bool:
@@ -470,6 +683,9 @@ def main(argv: list[str] | None = None) -> int:
         "max_score",
         "detection_time_s",
         "files_before_detection",
+        "files_total",
+        "files_targeted",
+        "pct_of_targeted_lost",
         "events_analyzed",
         "canary_hit",
         "run_duration_s",
@@ -492,6 +708,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"  alert={row['alert_fired']} level={row['max_level']} "
                     f"score={row['max_score']} dt={row['detection_time_s']} "
                     f"fbd={row['files_before_detection']} "
+                    f"files_total={row['files_total']} "
+                    f"targeted={row['files_targeted']} "
+                    f"pct={row['pct_of_targeted_lost']} "
                     f"restore_ok={row['restore_ok']} "
                     f"duration={row['run_duration_s']}s"
                 )
@@ -506,6 +725,7 @@ def main(argv: list[str] | None = None) -> int:
         "mean_detection_time_s",
         "max_detection_time_s",
         "mean_files_before_detection",
+        "mean_pct_of_targeted_lost",
         "mean_events_analyzed",
         "mean_max_score",
     ]
