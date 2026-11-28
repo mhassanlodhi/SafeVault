@@ -324,6 +324,8 @@ class SafeVaultApp:
                             "event_type": ev.event_type,
                             "path": ev.path,
                             "is_canary": ev.is_canary,
+                            "entropy": ev.entropy,
+                            "entropy_prev": ev.entropy_prev,
                         },
                     }
                 )

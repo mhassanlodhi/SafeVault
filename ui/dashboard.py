@@ -188,7 +188,7 @@ def _entropy_text(data: dict) -> str:
     if value is None or value == "":
         return "-"
     try:
-        return "%.2f" % float(value)
+        return "%.1f" % float(value)
     except (TypeError, ValueError):
         return "-"
 
